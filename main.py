@@ -6,6 +6,7 @@ from fastapi.responses import RedirectResponse
 from app.core.config import settings
 from app.core.cors import setup_cors
 from app.core.rate_limit import setup_rate_limit
+from app.core.wsgi import make_wsgi_application
 from app.db.session import Base, engine
 from app.routers import admin, auth, devices, notifications
 from app.services.scheduler import shutdown_scheduler, start_scheduler
@@ -53,6 +54,11 @@ async def health_check():
 @app.get("/", include_in_schema=False)
 async def root():
     return RedirectResponse(url="/docs")
+
+
+# Expose a WSGI `application` callable for cPanel Phusion Passenger
+# (`passenger_wsgi.py` loads `main.py` and reads `wsgi.application`).
+application = make_wsgi_application(app)
 
 
 if __name__ == "__main__":
