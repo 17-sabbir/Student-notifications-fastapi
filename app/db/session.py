@@ -18,6 +18,7 @@ _engine_kwargs: dict = {
 if _is_sqlite:
     _engine_kwargs["poolclass"] = pool.NullPool
 elif settings.DB_USE_NULL_POOL:
+    # Passenger may run each WSGI request in a new asyncio event loop.
     _engine_kwargs["poolclass"] = pool.NullPool
     _engine_kwargs["connect_args"] = {"timeout": 10}
 else:
