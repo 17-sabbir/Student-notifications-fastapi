@@ -1,12 +1,19 @@
 from contextlib import asynccontextmanager
+import logging
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
+
 from app.core.config import settings
 from app.core.cors import setup_cors
 from app.core.rate_limit import setup_rate_limit
-from app.db.session import engine, Base
-from app.routers import auth, notifications, admin, devices
-from app.services.scheduler import start_scheduler
+from app.db.session import Base, engine
+from app.routers import admin, auth, devices, notifications
+from app.services.scheduler import shutdown_scheduler, start_scheduler
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
 
 
 @asynccontextmanager
@@ -14,7 +21,11 @@ async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     start_scheduler()
-    yield
+    try:
+        yield
+    finally:
+        shutdown_scheduler()
+        await engine.dispose()
 
 
 app = FastAPI(

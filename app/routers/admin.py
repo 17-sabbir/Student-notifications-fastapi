@@ -1,11 +1,13 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+import logging
 from typing import Optional
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.jwt import get_current_user
+from app.core.timezone import to_bd_isoformat
 from app.db.session import get_db
 from app.models.user import User
-from app.models.notification import Notification, NotificationRead
 from app.schemas.notification import (
     AdminNotificationDetail,
     AdminNotificationSummary,
@@ -20,11 +22,10 @@ from app.schemas.user import (
     UserSearchResponse,
     UserStatusUpdateSchema,
 )
-from app.services.notification import NotificationService
 from app.services.firebase_auth import FirebaseAuthService
-from app.core.jwt import get_current_user
-from app.core.timezone import to_bd_isoformat
+from app.services.notification import NotificationService
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -34,17 +35,31 @@ async def require_admin(current_user: User = Depends(get_current_user)):
     return current_user
 
 
-@router.post("/notifications", response_model=NotificationResponse)
+@router.post("/notifications", response_model=NotificationResponse, status_code=status.HTTP_201_CREATED)
 async def create_notification(
     data: NotificationCreate,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Admin] Creating notification by admin_id={current_user.id} title='{data.title}' is_global={data.is_global}")
-    notification = await NotificationService.create_notification(
-        db, data.title, data.body, current_user.id, data.is_global
+    logger.info(
+        "Admin %s creating notification title=%r is_global=%s",
+        current_user.id,
+        data.title,
+        data.is_global,
     )
-    print(f"[Admin] Notification created id={notification.id}")
+    notification = await NotificationService.create_notification(
+        db,
+        data.title,
+        data.body,
+        current_user.id,
+        data.is_global,
+        send_immediately=False,
+    )
+    background_tasks.add_task(
+        NotificationService.send_initial_notification_by_id,
+        str(notification.id),
+    )
     return NotificationResponse(
         id=str(notification.id),
         title=notification.title,
@@ -57,16 +72,16 @@ async def create_notification(
 @router.get("/users", response_model=list[UserSearchResponse])
 async def list_users(
     search: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Admin] Listing users search='{search}' admin_id={current_user.id}")
-    query = select(User)
+    query = select(User).order_by(User.role.asc(), User.email.asc()).limit(limit).offset(offset)
     if search:
-        query = query.where(User.email.ilike(f"%{search}%"))
+        query = query.where(User.email.ilike(f"%{search.strip()}%"))
     result = await db.execute(query)
     users = result.scalars().all()
-    print(f"[Admin] Found {len(users)} users")
     return [
         UserSearchResponse(
             id=str(u.id),
@@ -86,7 +101,11 @@ async def update_user_status(
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Admin] Updating status user_id={user_id} is_active={data.is_active} by admin_id={current_user.id}")
+    if user_id == current_user.id and not data.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot deactivate your own account",
+        )
 
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
@@ -96,23 +115,22 @@ async def update_user_status(
     user.is_active = data.is_active
     await db.commit()
     await db.refresh(user)
-    print(f"[Admin] Status updated user_id={user.id} email={user.email} is_active={user.is_active}")
+    logger.info("Admin %s set user_id=%s is_active=%s", current_user.id, user.id, user.is_active)
     return RoleUpdateResponse(id=str(user.id), email=user.email, role=user.role)
 
 
-@router.post("/users", response_model=AdminCreateResponse)
+@router.post("/users", response_model=AdminCreateResponse, status_code=status.HTTP_201_CREATED)
 async def create_admin(
     data: AdminCreateSchema,
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Admin] Creating pending admin email='{data.email}' by admin_id={current_user.id}")
+    logger.info("Admin %s creating pending admin email=%s", current_user.id, data.email)
     try:
         user = await FirebaseAuthService.create_pending_admin(db, data.email, data.password)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
 
-    print(f"[Admin] Pending admin created user_id={user.id} email={user.email}")
     return AdminCreateResponse(
         id=str(user.id),
         email=user.email,
@@ -127,12 +145,10 @@ async def list_pending_admins(
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Admin] Listing pending admins admin_id={current_user.id}")
     result = await db.execute(
-        select(User).where(User.role == "admin", User.is_verified == False)
+        select(User).where(User.role == "admin", User.is_verified.is_(False))
     )
     pending_admins = result.scalars().all()
-    print(f"[Admin] Found {len(pending_admins)} pending admins")
     return [
         UserSearchResponse(
             id=str(u.id),
@@ -151,8 +167,6 @@ async def verify_admin(
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Admin] Verifying admin user_id={user_id} by admin_id={current_user.id}")
-
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
     if not user:
@@ -164,7 +178,8 @@ async def verify_admin(
     user.is_verified = True
     await db.commit()
     await db.refresh(user)
-    print(f"[Admin] Admin verified user_id={user.id} email={user.email}")
+    await FirebaseAuthService.mark_firebase_email_verified(user.email)
+    logger.info("Admin %s verified admin user_id=%s", current_user.id, user.id)
     return RoleUpdateResponse(id=str(user.id), email=user.email, role=user.role)
 
 
@@ -175,9 +190,7 @@ async def list_all_notifications(
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Admin] Listing all notifications limit={limit} offset={offset} admin_id={current_user.id}")
     notifications = await NotificationService.list_notifications_with_stats(db, limit, offset)
-    print(f"[Admin] Found {len(notifications)} notifications")
     return [AdminNotificationSummary(**n) for n in notifications]
 
 
@@ -187,11 +200,23 @@ async def get_notification_detail(
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Admin] Notification detail notification_id={notification_id} admin_id={current_user.id}")
     notification = await NotificationService.get_notification_with_stats(db, notification_id)
     if not notification:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
     return AdminNotificationDetail(**notification)
+
+
+@router.delete("/notifications/{notification_id}")
+async def delete_notification(
+    notification_id: str,
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    deleted = await NotificationService.delete_notification(db, notification_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
+    logger.info("Admin %s deleted notification id=%s", current_user.id, notification_id)
+    return {"message": "Notification deleted"}
 
 
 @router.get("/notifications/{notification_id}/users", response_model=list[AdminNotificationUser])
@@ -204,10 +229,6 @@ async def get_notification_recipients(
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    print(
-        f"[Admin] Notification recipients notification_id={notification_id} "
-        f"status={status_filter} search='{search}' admin_id={current_user.id}"
-    )
     exists = await NotificationService.get_notification_with_stats(db, notification_id)
     if not exists:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
@@ -219,5 +240,4 @@ async def get_notification_recipients(
         limit=limit,
         offset=offset,
     )
-    print(f"[Admin] Returning {len(recipients)} recipients for notification_id={notification_id}")
     return [AdminNotificationUser(**r) for r in recipients]

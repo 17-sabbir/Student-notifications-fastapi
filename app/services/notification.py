@@ -1,47 +1,92 @@
-from datetime import datetime, timedelta
-from typing import Optional
 import asyncio
-from sqlalchemy import select, and_, or_, func, case
+import logging
+from datetime import timedelta
+from typing import Optional
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.models.notification import NotificationRead, Notification
-from app.models.device_token import DeviceToken
-from app.models.user import User
+
 from app.core.config import settings
-from app.core.timezone import utc_now, to_bd_isoformat
+from app.core.timezone import to_bd_isoformat, utc_now
+from app.db.session import AsyncSessionLocal
+from app.models.device_token import DeviceToken
+from app.models.notification import Notification, NotificationRead
+from app.models.user import User
 from app.services.fcm import send_fcm_notification
+
+logger = logging.getLogger(__name__)
 
 
 class NotificationService:
     @staticmethod
-    async def create_notification(db: AsyncSession, title: str, body: str, created_by_admin_id, is_global=True):
-        print(f"[Notification] Creating notification title='{title}' body='{body}' is_global={is_global} created_by={created_by_admin_id}")
+    async def create_notification(
+        db: AsyncSession,
+        title: str,
+        body: str,
+        created_by_admin_id: str,
+        is_global: bool = True,
+        send_immediately: bool = True,
+    ) -> Notification:
+        clean_title = title.strip()
+        clean_body = body.strip()
+        logger.info(
+            "Creating notification title=%r is_global=%s created_by=%s",
+            clean_title,
+            is_global,
+            created_by_admin_id,
+        )
+
         notification = Notification(
-            title=title,
-            body=body,
+            title=clean_title,
+            body=clean_body,
             created_by_admin_id=created_by_admin_id,
             is_global=is_global,
         )
         db.add(notification)
         await db.flush()
-        print(f"[Notification] Notification flushed id={notification.id}")
 
-        result = await db.execute(select(User.id).where(User.is_active == True, User.role != "admin"))
+        result = await db.execute(
+            select(User.id).where(User.is_active.is_(True), User.role != "admin")
+        )
         user_ids = [row[0] for row in result.fetchall()]
-        print(f"[Notification] Found {len(user_ids)} active non-admin users")
-        # Stamp last_notified_at at creation: the initial send runs right after
-        # this commit, so the rows must not look "never notified" (NULL) to the
-        # re-notify scheduler - it treats NULL as eligible and would re-send
-        # the brand-new notification during the initial send's window.
+        logger.info("Assigning notification id=%s to %d active students", notification.id, len(user_ids))
+
+        # Stamp last_notified_at at creation so the re-notify scheduler does not
+        # pick up a brand-new notification before its initial send window passes.
         now = utc_now()
-        for uid in user_ids:
-            db.add(NotificationRead(notification_id=notification.id, user_id=uid, last_notified_at=now))
+        if user_ids:
+            db.add_all(
+                [
+                    NotificationRead(
+                        notification_id=notification.id,
+                        user_id=uid,
+                        last_notified_at=now,
+                    )
+                    for uid in user_ids
+                ]
+            )
 
         await db.commit()
         await db.refresh(notification)
-        print(f"[Notification] Committed notification id={notification.id}, title={title}")
 
-        await NotificationService.send_initial_notification(db, notification)
+        if send_immediately:
+            await NotificationService.send_initial_notification(db, notification)
+
         return notification
+
+    @staticmethod
+    async def send_initial_notification_by_id(notification_id: str) -> None:
+        async with AsyncSessionLocal() as db:
+            try:
+                result = await db.execute(
+                    select(Notification).where(Notification.id == notification_id)
+                )
+                notification = result.scalar_one_or_none()
+                if not notification:
+                    logger.warning("Background send skipped: notification id=%s not found", notification_id)
+                    return
+                await NotificationService.send_initial_notification(db, notification)
+            except Exception:
+                logger.exception("Background initial FCM send failed for notification id=%s", notification_id)
 
     @staticmethod
     async def send_initial_notification(db: AsyncSession, notification: Notification):
@@ -58,7 +103,7 @@ class NotificationService:
             )
         )
         rows = result.fetchall()
-        print(f"[Notification] Sending initial notification id={notification.id} to {len(rows)} device rows")
+        logger.info("Sending initial notification id=%s to %d device rows", notification.id, len(rows))
 
         eligible_rows = []
         sent_tokens = set()
@@ -67,6 +112,9 @@ class NotificationService:
                 continue
             sent_tokens.add(device.fcm_token)
             eligible_rows.append((read, device))
+
+        if not eligible_rows:
+            return
 
         semaphore = asyncio.Semaphore(settings.FCM_SEND_CONCURRENCY)
 
@@ -84,16 +132,18 @@ class NotificationService:
             *(send_to_device(read, device) for read, device in eligible_rows),
             return_exceptions=True,
         )
+
         successful_sends = 0
+        invalid_device_ids = []
         touched = False
-        for result in results:
-            if isinstance(result, Exception):
-                print(f"[Notification] Initial FCM send failed: {result}")
+
+        for res in results:
+            if isinstance(res, Exception):
+                logger.warning("Initial FCM send raised exception: %s", res)
                 continue
-            read, device, success, invalid_token = result
+            read, device, success, invalid_token = res
             if invalid_token:
-                print(f"[Notification] Deleting unregistered token={device.fcm_token[:20]}... user_id={device.user_id}")
-                await db.delete(device)
+                invalid_device_ids.append(device.id)
                 touched = True
                 continue
             read.last_notified_at = now
@@ -101,14 +151,17 @@ class NotificationService:
             if success:
                 successful_sends += 1
 
+        if invalid_device_ids:
+            logger.info("Removing %d invalid device tokens", len(invalid_device_ids))
+            await db.execute(delete(DeviceToken).where(DeviceToken.id.in_(invalid_device_ids)))
+
         if touched:
             await db.commit()
 
-        print(f"[Notification] Initially sent notification id={notification.id} to {successful_sends} devices")
+        logger.info("Initial send complete for id=%s: %d delivered", notification.id, successful_sends)
 
     @staticmethod
-    async def get_user_notifications(db: AsyncSession, user_id) -> list[dict]:
-        print(f"[Notification] Fetching notifications for user_id={user_id}")
+    async def get_user_notifications(db: AsyncSession, user_id: str) -> list[dict]:
         result = await db.execute(
             select(Notification, NotificationRead)
             .join(NotificationRead, Notification.id == NotificationRead.notification_id)
@@ -127,26 +180,54 @@ class NotificationService:
                 "read_at": to_bd_isoformat(read.read_at),
                 "last_notified_at": to_bd_isoformat(read.last_notified_at),
             })
-        print(f"[Notification] Returning {len(notifications)} notifications for user_id={user_id}")
         return notifications
 
     @staticmethod
-    async def mark_as_read(db: AsyncSession, notification_id, user_id):
-        print(f"[Notification] Mark as read notification_id={notification_id} user_id={user_id}")
+    async def mark_as_read(db: AsyncSession, notification_id: str, user_id: str):
         result = await db.execute(
             select(NotificationRead).where(
-                and_(NotificationRead.notification_id == notification_id, NotificationRead.user_id == user_id)
+                and_(
+                    NotificationRead.notification_id == notification_id,
+                    NotificationRead.user_id == user_id,
+                )
             )
         )
         read = result.scalar_one_or_none()
         if not read:
-            print(f"[Notification] NotificationRead not found for notification_id={notification_id} user_id={user_id}")
             return None
-        read.is_read = True
-        read.read_at = utc_now()
-        await db.commit()
-        print(f"[Notification] Marked as read notification_id={notification_id} user_id={user_id}")
+        if not read.is_read:
+            read.is_read = True
+            read.read_at = utc_now()
+            await db.commit()
         return read
+
+    @staticmethod
+    async def mark_all_as_read(db: AsyncSession, user_id: str) -> int:
+        now = utc_now()
+        result = await db.execute(
+            update(NotificationRead)
+            .where(
+                and_(
+                    NotificationRead.user_id == user_id,
+                    NotificationRead.is_read.is_(False),
+                )
+            )
+            .values(is_read=True, read_at=now)
+        )
+        await db.commit()
+        return result.rowcount or 0
+
+    @staticmethod
+    async def delete_notification(db: AsyncSession, notification_id: str) -> bool:
+        result = await db.execute(
+            select(Notification).where(Notification.id == notification_id)
+        )
+        notification = result.scalar_one_or_none()
+        if not notification:
+            return False
+        await db.delete(notification)
+        await db.commit()
+        return True
 
     @staticmethod
     async def list_notifications_with_stats(
@@ -168,20 +249,18 @@ class NotificationService:
             .offset(offset)
         )
         rows = result.all()
-        notifications = []
-        for notification, total, read_count in rows:
-            notifications.append(
-                {
-                    "id": str(notification.id),
-                    "title": notification.title,
-                    "body": notification.body,
-                    "created_at": to_bd_isoformat(notification.created_at),
-                    "total_recipients": total,
-                    "read_count": read_count,
-                    "unread_count": total - read_count,
-                }
-            )
-        return notifications
+        return [
+            {
+                "id": str(notification.id),
+                "title": notification.title,
+                "body": notification.body,
+                "created_at": to_bd_isoformat(notification.created_at),
+                "total_recipients": total,
+                "read_count": read_count,
+                "unread_count": total - read_count,
+            }
+            for notification, total, read_count in rows
+        ]
 
     @staticmethod
     async def get_notification_with_stats(db: AsyncSession, notification_id: str) -> Optional[dict]:
@@ -249,7 +328,7 @@ class NotificationService:
     @staticmethod
     async def send_re_notifications(db: AsyncSession):
         now = utc_now()
-        print(f"[Notification] Checking unread notifications for re-notification at {now.isoformat()}")
+        cutoff = now - timedelta(minutes=settings.NOTIFICATION_RENOTIFY_INTERVAL_MINUTES)
         result = await db.execute(
             select(NotificationRead, Notification, DeviceToken)
             .join(Notification, Notification.id == NotificationRead.notification_id)
@@ -261,16 +340,28 @@ class NotificationService:
                 User.role != "admin",
                 or_(
                     NotificationRead.last_notified_at.is_(None),
-                    NotificationRead.last_notified_at
-                    < now - timedelta(minutes=settings.NOTIFICATION_RENOTIFY_INTERVAL_MINUTES),
+                    NotificationRead.last_notified_at < cutoff,
                 ),
             )
         )
         rows = result.fetchall()
-        print(f"[Notification] Found {len(rows)} unread notification-device pairs to re-notify")
+        if not rows:
+            return
+
+        logger.info("Found %d unread notification-device pairs to re-notify", len(rows))
+
+        deduped_rows = []
+        seen_pairs = set()
+        for read, notification, device in rows:
+            pair = (notification.id, device.fcm_token)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            deduped_rows.append((read, notification, device))
 
         count = 0
         touched = False
+        invalid_device_ids = []
         semaphore = asyncio.Semaphore(settings.FCM_SEND_CONCURRENCY)
 
         async def send_and_maybe_cleanup(read, notification, device):
@@ -284,26 +375,28 @@ class NotificationService:
             return read, device, success, invalid_token
 
         results = await asyncio.gather(
-            *(send_and_maybe_cleanup(read, notification, device) for read, notification, device in rows),
+            *(send_and_maybe_cleanup(read, notification, device) for read, notification, device in deduped_rows),
             return_exceptions=True,
         )
-        for result in results:
-            if isinstance(result, Exception):
-                print(f"[Notification] Re-notify FCM send failed: {result}")
+        for res in results:
+            if isinstance(res, Exception):
+                logger.warning("Re-notify FCM send raised exception: %s", res)
                 continue
-            read, device, success, invalid_token = result
+            read, device, success, invalid_token = res
             if invalid_token:
-                print(f"[Notification] Deleting unregistered token={device.fcm_token[:20]}... user_id={device.user_id}")
-                await db.delete(device)
+                invalid_device_ids.append(device.id)
                 touched = True
                 continue
             read.last_notified_at = now
             touched = True
             if success:
                 count += 1
-                print(f"[Notification] Successfully re-notified device user_id={device.user_id}")
+
+        if invalid_device_ids:
+            logger.info("Deleting %d invalid device tokens during re-notify", len(invalid_device_ids))
+            await db.execute(delete(DeviceToken).where(DeviceToken.id.in_(invalid_device_ids)))
 
         if touched:
             await db.commit()
 
-        print(f"[Notification] Re-notified {count} unread notifications")
+        logger.info("Re-notified %d unread notifications", count)

@@ -1,8 +1,11 @@
-import firebase_admin
-from firebase_admin import messaging
-from app.core.config import settings
 import asyncio
 import json
+import logging
+from firebase_admin import messaging
+
+from app.core.firebase import ensure_firebase_initialized
+
+logger = logging.getLogger(__name__)
 
 
 async def send_fcm_notification(
@@ -17,19 +20,11 @@ async def send_fcm_notification(
     success=True when Firebase accepted the message.
     invalid_token=True when Firebase reported this token as no longer valid.
     """
-    if not settings.FIREBASE_CREDENTIALS_PATH:
-        print("[FCM] Skipping send: FIREBASE_CREDENTIALS_PATH is not configured")
+    if not ensure_firebase_initialized():
+        logger.debug("Skipping FCM send: Firebase Admin not initialized")
         return False, False
 
     try:
-        if not firebase_admin._apps:
-            cred_file = settings.firebase_credentials_file
-            if not cred_file.exists():
-                print(f"[FCM] Skipping send: {cred_file} not found")
-                return False, False
-            cred = firebase_admin.credentials.Certificate(str(cred_file))
-            firebase_admin.initialize_app(cred)
-
         message = messaging.Message(
             notification=messaging.Notification(
                 title=title,
@@ -56,27 +51,33 @@ async def send_fcm_notification(
         )
 
         response = await asyncio.to_thread(messaging.send, message)
-        print(json.dumps({
-            "event": "fcm_accepted",
-            "notification_id": notification_id,
-            "firebase_message_id": response,
-            "token_prefix": fcm_token[:12],
-        }))
+        logger.info(
+            json.dumps({
+                "event": "fcm_accepted",
+                "notification_id": notification_id,
+                "firebase_message_id": response,
+                "token_prefix": fcm_token[:12],
+            })
+        )
         return True, False
-    except messaging.UnregisteredError as e:
-        print(json.dumps({
-            "event": "fcm_send_failed",
-            "notification_id": notification_id,
-            "token_prefix": fcm_token[:12],
-            "error": str(e),
-            "unregistered": True,
-        }))
+    except (messaging.UnregisteredError, messaging.SenderIdMismatchError) as e:
+        logger.warning(
+            json.dumps({
+                "event": "fcm_send_failed",
+                "notification_id": notification_id,
+                "token_prefix": fcm_token[:12],
+                "error": str(e),
+                "unregistered": True,
+            })
+        )
         return False, True
     except Exception as e:
-        print(json.dumps({
-            "event": "fcm_send_failed",
-            "notification_id": notification_id,
-            "token_prefix": fcm_token[:12],
-            "error": str(e),
-        }))
+        logger.warning(
+            json.dumps({
+                "event": "fcm_send_failed",
+                "notification_id": notification_id,
+                "token_prefix": fcm_token[:12],
+                "error": str(e),
+            })
+        )
         return False, False

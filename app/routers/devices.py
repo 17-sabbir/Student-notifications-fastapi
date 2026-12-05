@@ -1,14 +1,17 @@
+import logging
 from fastapi import APIRouter, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from app.db.session import get_db
-from app.models.user import User
-from app.models.device_token import DeviceToken
-from app.schemas.notification import DeviceTokenCreate, DeviceTokenUnregister
-from app.services.auth import AuthService
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.jwt import get_current_user
 from app.core.timezone import to_bd_isoformat
+from app.db.session import get_db
+from app.models.device_token import DeviceToken
+from app.models.user import User
+from app.schemas.notification import DeviceTokenCreate, DeviceTokenUnregister
+from app.services.auth import AuthService
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -17,14 +20,13 @@ async def list_devices(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Router] GET /devices/ user_id={current_user.id}")
     result = await db.execute(
         select(DeviceToken)
         .where(DeviceToken.user_id == current_user.id)
         .order_by(DeviceToken.last_seen_at.desc().nulls_last())
     )
     devices = result.scalars().all()
-    print(f"[Router] Returning {len(devices)} devices for user_id={current_user.id}")
+    logger.debug("Returning %d devices for user_id=%s", len(devices), current_user.id)
     return [
         {
             "device_id": device.device_id,
@@ -42,8 +44,9 @@ async def register_device(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Router] POST /devices/register user_id={current_user.id} platform={data.platform} device_id={data.device_id}")
-    await AuthService.register_device(db, current_user, data.fcm_token, data.platform, data.device_id)
+    await AuthService.register_device(
+        db, current_user, data.fcm_token, data.platform, data.device_id
+    )
     return {"message": "Device registered successfully"}
 
 
@@ -53,7 +56,6 @@ async def unregister_device(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    print(f"[Router] DELETE /devices/unregister user_id={current_user.id} device_id={data.device_id}")
     await AuthService.unregister_device(
         db,
         current_user,
