@@ -12,7 +12,7 @@ os.environ.setdefault("DB_URL", "sqlite+aiosqlite:///:memory:")
 from app.db.session import Base, get_db  # noqa: E402
 from app.models.user import User  # noqa: E402
 from app.core.security import get_password_hash  # noqa: E402
-from main import app  # noqa: E402
+from main import app, application  # noqa: E402
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 
@@ -54,6 +54,29 @@ class BackendApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "healthy")
+
+    def test_wsgi_application_health(self):
+        import io
+
+        captured = {}
+
+        def start_response(status, headers):
+            captured["status"] = status
+            captured["headers"] = headers
+
+        environ = {
+            "REQUEST_METHOD": "GET",
+            "SCRIPT_NAME": "",
+            "PATH_INFO": "/health",
+            "QUERY_STRING": "",
+            "SERVER_NAME": "notify.uerd.org",
+            "SERVER_PORT": "443",
+            "wsgi.url_scheme": "https",
+            "wsgi.input": io.BytesIO(b""),
+        }
+        chunks = application(environ, start_response)
+        self.assertEqual(captured["status"], "200 OK")
+        self.assertIn(b'"healthy"', b"".join(chunks))
 
     async def test_firebase_auth_unverified_student_rejected(self):
         with patch(
