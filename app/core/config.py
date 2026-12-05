@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     DB_PORT: int = 5432
     DB_NAME: str = "student_notifications"
     DB_URL: str | None = None
-    DB_USE_NULL_POOL: bool = False
+    DB_USE_NULL_POOL: bool = True
     DB_POOL_SIZE: PositiveInt = 5
     DB_MAX_OVERFLOW: int = 10
 
