@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     DB_PORT: int = 5432
     DB_NAME: str = "student_notifications"
     DB_URL: str | None = None
+    DB_USE_NULL_POOL: bool = False
+    DB_POOL_SIZE: PositiveInt = 5
+    DB_MAX_OVERFLOW: int = 10
 
     FIREBASE_CREDENTIALS_PATH: str = "firebase-service-account.json"
     FIREBASE_PROJECT_ID: str = "notifications-app-b29a7"

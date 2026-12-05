@@ -1,10 +1,10 @@
 import logging
-import uuid
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from sqlalchemy import text
+
 from app.core.config import settings
 from app.db.session import AsyncSessionLocal
 from app.services.notification import NotificationService
-from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
 
@@ -27,20 +27,26 @@ async def _run_with_advisory_lock(session_factory, coroutine):
         except Exception:
             logger.exception("[Scheduler] Re-notify job failed")
             raise
-        finally:
-            try:
-                await db.close()
-            except Exception:
-                logger.debug("[Scheduler] Failed to close scheduler session", exc_info=True)
 
 
-@scheduler.scheduled_job("interval", seconds=settings.NOTIFICATION_SCHEDULER_INTERVAL_SECONDS, max_instances=1, coalesce=True)
+@scheduler.scheduled_job(
+    "interval",
+    seconds=settings.NOTIFICATION_SCHEDULER_INTERVAL_SECONDS,
+    max_instances=1,
+    coalesce=True,
+)
 async def re_notify_unread():
-    print("[Scheduler] Running re_notify_unread job...")
+    logger.debug("[Scheduler] Running re_notify_unread job")
     await _run_with_advisory_lock(AsyncSessionLocal, NotificationService.send_re_notifications)
-    print("[Scheduler] re_notify_unread job completed")
 
 
 def start_scheduler():
-    scheduler.start()
-    print("[Scheduler] Scheduler started")
+    if not scheduler.running:
+        scheduler.start()
+        logger.info("[Scheduler] Scheduler started")
+
+
+def shutdown_scheduler():
+    if scheduler.running:
+        scheduler.shutdown(wait=False)
+        logger.info("[Scheduler] Scheduler stopped")

@@ -1,11 +1,19 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional
 
 
 class NotificationCreate(BaseModel):
-    title: str
-    body: str
+    title: str = Field(..., min_length=1, max_length=255)
+    body: str = Field(..., min_length=1)
     is_global: bool = True
+
+    @field_validator("title", "body")
+    @classmethod
+    def must_not_be_blank(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("Field cannot be empty or whitespace")
+        return stripped
 
 
 class NotificationResponse(BaseModel):
